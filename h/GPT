@@ -30,6 +30,18 @@ typedef struct gpt_entry_s {
   uint16_t name[36];
 } gpt_entry_t;
 
+#include "kernel.h"
+
+// Updates the flags of one partition entry on the parent disc, in both the
+// primary and backup tables, recomputing the entry-array and header CRCs.
+//   parent_id  = BlockDevices id of the disc
+//   block_size = disc block size
+//   index      = zero based entry index
+//   part_guid  = expected partition GUID of that entry (sanity check)
+_kernel_oserror *gpt_set_flags(unsigned parent_id, unsigned block_size,
+                               unsigned index, const guid_t *part_guid,
+                               uint64_t flags);
+
 // Returns the header if the data points to a valid header, else 0
 gpt_header_t *get_header(void *data, int size);
 

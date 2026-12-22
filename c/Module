@@ -156,6 +156,7 @@ static void device_added(unsigned device_id, device_info_t *info, void *pw)
 
       gpt_dev->type_guid = entry->type_guid;
       gpt_dev->part_guid = entry->part_guid;
+      gpt_dev->flags = entry->flags;
 
       gpt_dev->prev = last;
       gpt_dev->next = 0;
@@ -165,7 +166,7 @@ static void device_added(unsigned device_id, device_info_t *info, void *pw)
       gpt_dev->device_index = i+1;
 
       gpt_dev->offset = entry->first_lba;
-      gpt_dev->block_count = entry->last_lba - entry->first_lba;
+      gpt_dev->block_count = entry->last_lba - entry->first_lba + 1;
       gpt_dev->block_size = info->block_size;
 
       if (gpt_dev->prev == 0)
@@ -196,10 +197,13 @@ static void device_removed(unsigned device_id, void *pw)
       if (device->prev) device->prev->next = device->next;
         else devices = device->next;
 
+      device = device->next;
+
       deregister_device(old, pw);
       free(old);
+    } else {
+      device = device->next;
     }
-    device = device->next;
   }
 }
 
@@ -309,6 +313,20 @@ _kernel_oserror *driver_handler(_kernel_swi_regs *r, void *pw)
       r->r[2] = (unsigned)&device->part_guid;
 
       return 0;
+    }
+    if (r->r[1] == BlockDevice_DeviceOp_GetPartitonFlags) {
+      if (!r->r[2]) return &err_BadReason;
+      memcpy((void*)r->r[2], &device->flags, sizeof(device->flags));
+      return 0;
+    }
+    if (r->r[1] == BlockDevice_DeviceOp_SetPartitonFlags) {
+      uint64_t flags;
+      if (!r->r[2]) return &err_BadReason;
+      memcpy(&flags, (void*)r->r[2], sizeof(flags));
+      e = gpt_set_flags(device->parent_id, device->block_size,
+                        device->device_index - 1, &device->part_guid, flags);
+      if (!e) device->flags = flags;
+      return e;
     }
     // fall-through
   default:

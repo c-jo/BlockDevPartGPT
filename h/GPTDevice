@@ -20,6 +20,7 @@ typedef struct gpt_device_s {
   unsigned block_size;
   guid_t type_guid;
   guid_t part_guid;
+  uint64_t flags;
   char description[64];
 } gpt_device_t;
 
