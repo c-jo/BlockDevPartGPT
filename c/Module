@@ -102,33 +102,32 @@ static void device_added(unsigned device_id, device_info_t *info, void *pw)
   if (info->block_count == 0 || info->block_size == 0)
     return;
 
-  unsigned gpt_size = (16*1024 / info->block_size) + 1;
-//  printf("GPT size if %d blocks\n", gpt_size);
-
-  void *gpt = malloc(gpt_size * info->block_size);
-  if (!gpt) {
-    return;
+  gpt_table_t table;
+  switch (gpt_load(device_id, info->block_size, &table)) {
+    case GPT_OK:
+      break;
+    case GPT_PRIMARY_BAD:
+      printf("BlockDevPartGPT: device %d: primary GPT entries are corrupt, "
+             "no partitions added\n", device_id);
+      return;
+    case GPT_BACKUP_BAD:
+      printf("BlockDevPartGPT: device %d: backup GPT is missing or invalid, "
+             "no partitions added\n", device_id);
+      return;
+    case GPT_MISMATCH:
+      printf("BlockDevPartGPT: device %d: primary and backup GPT differ, "
+             "no partitions added\n", device_id);
+      return;
+    default:
+      dprintf(("", "GPT header not found.\n"));
+      return;
   }
 
-  transfer_block_t xb = { 1, gpt, gpt_size };
-  if (_swix(BlockDevice_Read, _INR(0,2), device_id, 0, &xb ) != 0) {
-    free(gpt);
-    return;
-  }
-
-  gpt_header_t *header = get_header( gpt, gpt_size * info->block_size );
-  if (!header) {
-    dprintf(("", "GPT header not found.\n"));
-    free(gpt);
-    return;
-  }
-
+  gpt_header_t *header = table.header;
   dprintf(("", "GPT header found with %d entries.\n", header->entry_count));
-//  printf("%d partitons of %d", header->entry_count, header->entry_size);
-//  printf("entries start at %lld\n", header->entries_start_lba);
   int i;
   for (i = 0; i < header->entry_count; i++) {
-    gpt_entry_t *entry = (gpt_entry_t*)((char*)gpt + info->block_size + (i * header->entry_size));
+    gpt_entry_t *entry = (gpt_entry_t*)((char*)table.entries + (i * header->entry_size));
     if (!memcmp(&entry->type_guid, &null_guid, 16))
       continue;
 
@@ -178,7 +177,7 @@ static void device_added(unsigned device_id, device_info_t *info, void *pw)
     }
   }
 
-  free(gpt);
+  gpt_table_free(&table);
 }
 
 // Remove the partitions associated with the given device (if any).

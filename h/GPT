@@ -32,6 +32,28 @@ typedef struct gpt_entry_s {
 
 #include "kernel.h"
 
+// A validated GPT: the header block and the entry array it describes. Both
+// are malloc'd; release with gpt_table_free.
+typedef struct gpt_table_s {
+  gpt_header_t *header;
+  void         *entries;
+  uint32_t      entries_bytes;
+  unsigned      entries_blocks;
+} gpt_table_t;
+
+typedef enum {
+  GPT_OK,           // Both tables valid and identical; *t is filled in
+  GPT_NONE,         // No GPT on the disc (or the disc could not be read)
+  GPT_PRIMARY_BAD,  // Primary header OK but its entries fail their CRC
+  GPT_BACKUP_BAD,   // Primary OK but the backup is missing or invalid
+  GPT_MISMATCH      // Both valid but they differ
+} gpt_status_t;
+
+// Reads the primary and backup tables of the disc and checks they agree.
+// *t is only valid (and must only be freed) when GPT_OK is returned.
+gpt_status_t gpt_load(unsigned parent_id, unsigned block_size, gpt_table_t *t);
+void gpt_table_free(gpt_table_t *t);
+
 // Updates the flags of one partition entry on the parent disc, in both the
 // primary and backup tables, recomputing the entry-array and header CRCs.
 //   parent_id  = BlockDevices id of the disc

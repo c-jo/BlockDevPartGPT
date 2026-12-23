@@ -17,7 +17,7 @@ RISC OS build system (amu + `CModule` makefile from the RISC OS source tree), no
 ## Architecture
 
 - `c/Module` – module entry points (`module_initialise`/`finalise`, `module_service`, `driver_handler`) plus the core logic:
-  - `device_scan` enumerates existing devices via `BlockDevice_Enumerate`; the service calls `Service_BlockDevices_DeviceAdded`/`DeviceRemoved`/`Dying` handle hotplug. Both paths go through `device_added`, which only considers `DeviceType_Disc` devices, reads the sectors after LBA 0 (first ~16K, header at LBA 1 and entries following), validates the header, and creates one `gpt_device_t` per non-empty entry, registering it with `BlockDevice_Register`.
+  - `device_scan` enumerates existing devices via `BlockDevice_Enumerate`; the service calls `Service_BlockDevices_DeviceAdded`/`DeviceRemoved`/`Dying` handle hotplug. Both paths go through `device_added`, which only considers `DeviceType_Disc` devices, calls `gpt_load` (`c/GPT`), which reads and validates both the primary (LBA 1) and backup tables (header CRC, entry-array CRC) and requires them to match; if the primary is corrupt, or the backup is missing/invalid or differs, it prints a message and adds no partitions. Otherwise it creates one `gpt_device_t` per non-empty entry, registering it with `BlockDevice_Register`.
   - `driver_handler` is the driver entry (CMHG generic veneer `driver_entry`) that BlockDevices calls for the partitions we register. It looks up the `gpt_device_t` by device id, adds `offset` to `xb->lba`, forwards Read/Write/Verify to the parent device, then restores the LBA. `DeviceOp_PartitionInfo` returns the GPT scheme plus type/partition GUIDs. `DeviceOp_Get/SetPartitonFlags` (R2 -> 8-byte flags) read the cached flags or call `gpt_set_flags` (`c/GPT`), which rewrites the entry in both primary and backup tables and recomputes the entry-array and header CRCs.
 - `c/devices` – the global singly/doubly linked list `devices` of `gpt_device_t` (defined in `h/GPTDevice`), with `devices_find` (lookup by id) and `devices_deregister`. `devices_register` is largely superseded by `register_device` in `c/Module`.
 - `c/GPT` + `h/GPT` – GPT header/entry structs and `get_header` (checks "EFI PART" signature and header CRC32). `c/CRC32`, `c/GUID` are helpers.
@@ -26,5 +26,5 @@ RISC OS build system (amu + `CModule` makefile from the RISC OS source tree), no
 ## Gotchas
 
 - GPT's last LBA is inclusive, so partition `block_count` is `last_lba - first_lba + 1`.
-- Only the first ~16K of entries is read, and the backup GPT is never consulted.
+- A disc whose backup GPT is missing or invalid (e.g. an image grown after partitioning) gets no partitions at all, by design.
 - Debug output goes through DebugLib `dprintf` to printf (`PRINTF_OUTPUT`).

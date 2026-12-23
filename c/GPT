@@ -38,6 +38,96 @@ static _kernel_oserror *xfer(int swi, unsigned id, uint64_t lba, void *buf,
   return _swix(swi, _INR(0,2), id, 0, &xb);
 }
 
+static _kernel_oserror err_BadEntries = { 0, "Bad GPT entries" };
+
+void gpt_table_free(gpt_table_t *t)
+{
+  free(t->header);
+  free(t->entries);
+  t->header = 0;
+  t->entries = 0;
+}
+
+// Read and validate the table whose header is at hdr_lba: the header
+// (signature and CRC), then the entry array it points to (and its CRC).
+// Returns err_BadTable if there is no valid header there, err_BadEntries if
+// the header is fine but the entries fail their CRC.
+static _kernel_oserror *read_table(unsigned id, unsigned block_size,
+                                   uint64_t hdr_lba, gpt_table_t *t)
+{
+  _kernel_oserror *e;
+  memset(t, 0, sizeof(*t));
+
+  t->header = malloc(block_size);
+  if (!t->header) return &err_NoMem;
+
+  e = xfer(BlockDevice_Read, id, hdr_lba, t->header, 1);
+  if (e) goto fail;
+
+  gpt_header_t *hdr = t->header;
+  if (!get_header(hdr, block_size)
+      || hdr->header_size > block_size
+      || hdr->entry_size < sizeof(gpt_entry_t)
+      || hdr->entry_count == 0
+      || hdr->entry_count > 65536
+      || hdr->entry_size > 4096) {
+    e = &err_BadTable;
+    goto fail;
+  }
+
+  t->entries_bytes = hdr->entry_count * hdr->entry_size;
+  t->entries_blocks = (t->entries_bytes + block_size - 1) / block_size;
+  t->entries = malloc(t->entries_blocks * block_size);
+  if (!t->entries) { e = &err_NoMem; goto fail; }
+
+  e = xfer(BlockDevice_Read, id, hdr->entries_start_lba, t->entries,
+           t->entries_blocks);
+  if (e) goto fail;
+
+  if (crc32(t->entries, t->entries_bytes) != hdr->entries_crc) {
+    e = &err_BadEntries;
+    goto fail;
+  }
+  return 0;
+
+fail:
+  gpt_table_free(t);
+  return e;
+}
+
+gpt_status_t gpt_load(unsigned id, unsigned block_size, gpt_table_t *t)
+{
+  gpt_table_t backup;
+  _kernel_oserror *e = read_table(id, block_size, 1, t);
+
+  if (e == &err_BadEntries) return GPT_PRIMARY_BAD;
+  if (e) return GPT_NONE;   // Not GPT (or unreadable): nothing to report
+
+  gpt_header_t *p = t->header;
+  if (p->backup_lba <= 1 || read_table(id, block_size, p->backup_lba, &backup)) {
+    gpt_table_free(t);
+    return GPT_BACKUP_BAD;
+  }
+
+  gpt_header_t *b = backup.header;
+  int same = p->revision == b->revision
+          && p->header_size == b->header_size
+          && p->first_useable_lba == b->first_useable_lba
+          && p->last_useable_lba == b->last_useable_lba
+          && !memcmp(p->disc_guid, b->disc_guid, sizeof(p->disc_guid))
+          && p->entry_count == b->entry_count
+          && p->entry_size == b->entry_size
+          && p->entries_crc == b->entries_crc
+          && !memcmp(t->entries, backup.entries, t->entries_bytes);
+  gpt_table_free(&backup);
+
+  if (!same) {
+    gpt_table_free(t);
+    return GPT_MISMATCH;
+  }
+  return GPT_OK;
+}
+
 // Update one table (header at hdr_lba plus the entries it points to).
 // Returns err_BadTable if there is no valid header there.
 static _kernel_oserror *update_table(unsigned id, unsigned block_size,
@@ -45,56 +135,37 @@ static _kernel_oserror *update_table(unsigned id, unsigned block_size,
                                      const guid_t *part_guid, uint64_t flags,
                                      uint64_t *backup_lba)
 {
-  _kernel_oserror *e;
-  _kernel_oserror *result = 0;
-  uint8_t *hbuf = malloc(block_size);
-  uint8_t *ebuf = 0;
-  if (!hbuf) return &err_NoMem;
+  gpt_table_t t;
+  _kernel_oserror *e = read_table(id, block_size, hdr_lba, &t);
+  if (e == &err_BadEntries) e = &err_BadTable;
+  if (e) return e;
 
-  e = xfer(BlockDevice_Read, id, hdr_lba, hbuf, 1);
-  if (e) { result = e; goto done; }
-
-  gpt_header_t *hdr = (gpt_header_t*)hbuf;
-  if (!get_header(hdr, block_size)
-      || hdr->header_size > block_size
-      || hdr->entry_size < sizeof(gpt_entry_t)
-      || index >= hdr->entry_count
-      || hdr->entry_count > 65536
-      || hdr->entry_size > 4096) {
-    result = &err_BadTable;
-    goto done;
-  }
+  gpt_header_t *hdr = t.header;
   if (backup_lba) *backup_lba = hdr->backup_lba;
 
-  uint32_t bytes = hdr->entry_count * hdr->entry_size;
-  unsigned blocks = (bytes + block_size - 1) / block_size;
-  ebuf = malloc(blocks * block_size);
-  if (!ebuf) { result = &err_NoMem; goto done; }
+  if (index >= hdr->entry_count) {
+    gpt_table_free(&t);
+    return &err_NoEntry;
+  }
 
-  e = xfer(BlockDevice_Read, id, hdr->entries_start_lba, ebuf, blocks);
-  if (e) { result = e; goto done; }
-
-  gpt_entry_t *entry = (gpt_entry_t*)(ebuf + index * hdr->entry_size);
+  gpt_entry_t *entry = (gpt_entry_t*)((char*)t.entries + index * hdr->entry_size);
   if (memcmp(&entry->part_guid, part_guid, sizeof(guid_t)) != 0) {
-    result = &err_NoEntry;
-    goto done;
+    gpt_table_free(&t);
+    return &err_NoEntry;
   }
   entry->flags = flags;
 
-  hdr->entries_crc = crc32(ebuf, bytes);
+  hdr->entries_crc = crc32(t.entries, t.entries_bytes);
   hdr->header_crc = 0;
   hdr->header_crc = crc32(hdr, hdr->header_size);
 
-  // Entries first, so a failure part way leaves the old header CRC invalid
-  // rather than a valid header over stale entries.
-  e = xfer(BlockDevice_Write, id, hdr->entries_start_lba, ebuf, blocks);
-  if (e) { result = e; goto done; }
-  result = xfer(BlockDevice_Write, id, hdr_lba, hbuf, 1);
+  // Entries first, then the header that vouches for them.
+  e = xfer(BlockDevice_Write, id, hdr->entries_start_lba, t.entries,
+           t.entries_blocks);
+  if (!e) e = xfer(BlockDevice_Write, id, hdr_lba, t.header, 1);
 
-done:
-  free(ebuf);
-  free(hbuf);
-  return result;
+  gpt_table_free(&t);
+  return e;
 }
 
 _kernel_oserror *gpt_set_flags(unsigned parent_id, unsigned block_size,
